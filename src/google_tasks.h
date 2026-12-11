@@ -10,6 +10,7 @@
 int google_init(const char *token);
 void google_cleanup(void);
 int google_request(const char *method, const char *path, json_t *input, json_t **output);
+int gmail_send_raw(const char *raw);
 int google_items(const char *path, json_t **items);
 char *google_escape(const char *value);
 

@@ -1,0 +1,7 @@
+[Unit]
+Description=Send today's Google Tasks digest
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/tasksfs-notify.env
+ExecStart=/bin/sh -ec 'TASKSFS_ACCESS_TOKEN=$$(gcloud auth application-default print-access-token); export TASKSFS_ACCESS_TOKEN; exec "%h/.local/bin/tasks-notify"'

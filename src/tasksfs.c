@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #define FUSE_USE_VERSION 31
 #include "google_tasks.h"
+#include "notifications.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,8 +18,9 @@
 #define TASK_TITLE_LIMIT 250
 #define NEW_LIST_NAME ".new-list.json"
 #define NEW_TASK_NAME ".new.json"
+#define NOTIFICATIONS_NAME "notifications"
 
-enum kind { ROOT, LIST, TASK, NEW_LIST, NEW_TASK };
+enum kind { ROOT, LIST, TASK, NEW_LIST, NEW_TASK, NOTIFICATIONS, EMAIL_CONFIG };
 
 struct node {
     enum kind kind;
@@ -46,11 +48,11 @@ static int list_tasks(const char *id, json_t **items)
     return google_items(path, items);
 }
 
-static const char *entry_title(json_t *item, size_t max_length)
+static const char *entry_title(json_t *item, size_t max_length, bool root)
 {
     const char *title = json_field(item, "title");
     if (!title || !*title || *title == '.' || *title == '@' || strlen(title) > max_length ||
-        strchr(title, '/'))
+        strchr(title, '/') || (root && strcmp(title, NOTIFICATIONS_NAME) == 0))
         return NULL;
     return title;
 }
@@ -76,7 +78,7 @@ static int directory_names(const char *list_id, json_t **names)
         if (result < 0)
             break;
         const char *id = json_field(item, "id");
-        const char *title = entry_title(item, max_title_length);
+        const char *title = entry_title(item, max_title_length, !list_id);
         if (id && *id && title && !json_is_true(json_object_get(item, "deleted")) &&
             json_object_set(titles, title, json_boolean(!json_object_get(titles, title))) < 0)
             result = -ENOMEM;
@@ -90,7 +92,7 @@ static int directory_names(const char *list_id, json_t **names)
             continue;
         if (list_id && json_string_length(json_object_get(item, "title")) > TASK_TITLE_LIMIT)
             continue;
-        const char *title = entry_title(item, max_title_length);
+        const char *title = entry_title(item, max_title_length, !list_id);
         char name[256];
         int length;
         if (title && json_is_true(json_object_get(titles, title))) {
@@ -139,6 +141,14 @@ static int parse(const char *path, struct node *node)
 {
     if (!path || *path != '/')
         return -ENOENT;
+    if (strcmp(path, "/" NOTIFICATIONS_NAME) == 0) {
+        node->kind = NOTIFICATIONS;
+        return 0;
+    }
+    if (strcmp(path, "/" NOTIFICATIONS_NAME "/" NOTIFY_CONFIG_FILE) == 0) {
+        node->kind = EMAIL_CONFIG;
+        return 0;
+    }
     const char *list = path + 1;
     const char *slash = strchr(list, '/');
     if (!*list || strcmp(list, NEW_LIST_NAME) == 0) {
@@ -195,21 +205,27 @@ static struct opened *handle(const struct fuse_file_info *fi)
     return (struct opened *)(uintptr_t)fi->fh;
 }
 
-static int task_json(const struct node *node, char **data)
+static bool is_directory(enum kind kind)
 {
-    json_t *task;
-    int result = google_request("GET", node->api, NULL, &task);
-    if (result == 0 && !json_field(task, "id"))
+    return kind == ROOT || kind == LIST || kind == NOTIFICATIONS;
+}
+
+static int file_json(const struct node *node, char **data)
+{
+    json_t *value;
+    int result = node->kind == EMAIL_CONFIG ? notify_read_config(&value)
+                                           : google_request("GET", node->api, NULL, &value);
+    if (result == 0 && node->kind == TASK && !json_field(value, "id"))
         result = -EIO;
-    if (result == 0 && json_is_true(json_object_get(task, "deleted")))
+    if (result == 0 && node->kind == TASK && json_is_true(json_object_get(value, "deleted")))
         result = -ENOENT;
     if (result == 0) {
-        char *json = json_dumps(task, JSON_INDENT(2));
+        char *json = json_dumps(value, JSON_INDENT(2));
         if (!json || asprintf(data, "%s\n", json) < 0)
             result = -ENOMEM;
         free(json);
     }
-    json_decref(task);
+    json_decref(value);
     return result;
 }
 
@@ -226,8 +242,8 @@ static int fs_getattr(const char *path, struct stat *info, struct fuse_file_info
         size = file->size;
     } else {
         result = parse(path, &node);
-        if (result == 0 && node.kind == TASK) {
-            result = task_json(&node, &data);
+        if (result == 0 && (node.kind == TASK || node.kind == EMAIL_CONFIG)) {
+            result = file_json(&node, &data);
             if (result == 0) {
                 size = strlen(data);
                 free(data);
@@ -235,10 +251,11 @@ static int fs_getattr(const char *path, struct stat *info, struct fuse_file_info
         }
     }
     if (result == 0) {
-        bool directory = node.kind == ROOT || node.kind == LIST;
+        bool directory = is_directory(node.kind);
+        mode_t mode = node.kind == EMAIL_CONFIG ? 0600 : node.kind == TASK ? 0644 : 0222;
         *info = (struct stat){
             .st_mode = directory ? S_IFDIR | 0755
-                                   : S_IFREG | (node.kind == TASK ? 0644 : 0222),
+                                   : S_IFREG | mode,
             .st_nlink = directory ? 2 : 1,
             .st_uid = getuid(), .st_gid = getgid(), .st_size = (off_t)size,
         };
@@ -262,13 +279,15 @@ static int fs_readdir(const char *path, void *buffer, fuse_fill_dir_t fill, off_
             result = directory_names(NULL, &items);
         else if (node.kind == LIST)
             result = directory_names(node.list_id, &items);
-        else
+        else if (node.kind != NOTIFICATIONS)
             result = -ENOTDIR;
     }
     if (result == 0) {
-        const char *control = node.kind == ROOT ? NEW_LIST_NAME : NEW_TASK_NAME;
+        const char *control = node.kind == ROOT ? NEW_LIST_NAME :
+                              node.kind == LIST ? NEW_TASK_NAME : NOTIFY_CONFIG_FILE;
         if (fill(buffer, ".", NULL, 0, 0) || fill(buffer, "..", NULL, 0, 0) ||
-            fill(buffer, control, NULL, 0, 0))
+            fill(buffer, control, NULL, 0, 0) ||
+            (node.kind == ROOT && fill(buffer, NOTIFICATIONS_NAME, NULL, 0, 0)))
             result = -ENOMEM;
         const char *name;
         json_t *id;
@@ -295,15 +314,15 @@ static int fs_open(const char *path, struct fuse_file_info *fi)
     file->writable = (fi->flags & O_ACCMODE) != O_RDONLY;
     pthread_mutex_lock(&mutex);
     int result = parse(path, &file->node);
-    if (result == 0 && (file->node.kind == ROOT || file->node.kind == LIST))
+    if (result == 0 && is_directory(file->node.kind))
         result = -EISDIR;
     if (result == 0 && file->writable && !(fi->flags & O_TRUNC))
         result = -EINVAL;
-    if (result == 0 && file->node.kind == TASK) {
-        if (file->writable)
+    if (result == 0 && (file->node.kind == TASK || file->node.kind == EMAIL_CONFIG)) {
+        if (file->writable && file->node.kind == TASK)
             result = google_request("GET", file->node.api, NULL, NULL);
-        else {
-            result = task_json(&file->node, &file->data);
+        else if (!file->writable) {
+            result = file_json(&file->node, &file->data);
             if (result == 0)
                 file->size = strlen(file->data);
         }
@@ -381,6 +400,8 @@ static int fs_flush(const char *path, struct fuse_file_info *fi)
         const json_t *title = json_object_get(input, "title");
         if (!json_is_object(input)) {
             file->error = -EINVAL;
+        } else if (file->node.kind == EMAIL_CONFIG) {
+            file->error = notify_write_config(input);
         } else if (file->node.kind != NEW_LIST &&
                    json_string_length(title) > TASK_TITLE_LIMIT) {
             file->error = -ENAMETOOLONG;

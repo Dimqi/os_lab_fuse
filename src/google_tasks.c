@@ -10,6 +10,9 @@
 #ifndef GOOGLE_TASKS_ORIGIN
 #define GOOGLE_TASKS_ORIGIN "https://tasks.googleapis.com"
 #endif
+#ifndef GMAIL_ORIGIN
+#define GMAIL_ORIGIN "https://gmail.googleapis.com"
+#endif
 
 struct response {
     char *bytes;
@@ -132,7 +135,8 @@ static int http_error(long status)
     }
 }
 
-int google_request(const char *method, const char *path, json_t *input, json_t **output)
+static int request_json(const char *origin, const char *method, const char *path,
+                        json_t *input, json_t **output)
 {
     if (output)
         *output = NULL;
@@ -140,7 +144,7 @@ int google_request(const char *method, const char *path, json_t *input, json_t *
         return -ENOMEM;
     int result;
     char *url;
-    if (asprintf(&url, "%s%s", GOOGLE_TASKS_ORIGIN, path) < 0)
+    if (asprintf(&url, "%s%s", origin, path) < 0)
         return -ENOMEM;
     char *body = input ? json_dumps(input, JSON_COMPACT) : NULL;
     const char *type = input ? "Content-Type: application/json" : NULL;
@@ -159,6 +163,22 @@ int google_request(const char *method, const char *path, json_t *input, json_t *
         json_decref(response);
     free(url);
     free(body);
+    return result;
+}
+
+int google_request(const char *method, const char *path, json_t *input, json_t **output)
+{
+    return request_json(GOOGLE_TASKS_ORIGIN, method, path, input, output);
+}
+
+int gmail_send_raw(const char *raw)
+{
+    json_t *message = json_pack("{s:s}", "raw", raw);
+    if (!message)
+        return -ENOMEM;
+    int result = request_json(GMAIL_ORIGIN, "POST", "/gmail/v1/users/me/messages/send",
+                              message, NULL);
+    json_decref(message);
     return result;
 }
 

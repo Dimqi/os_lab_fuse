@@ -1,3 +1,5 @@
 *.docx
 /tasksfs
+/tasks-notify
 *.tmp
+/client_secret_*.json
