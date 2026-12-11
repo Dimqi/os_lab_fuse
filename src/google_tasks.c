@@ -49,27 +49,40 @@ static size_t receive(char *bytes, size_t size, size_t count, void *argument)
     return length;
 }
 
-static int http_get(const char *url, long *status, json_t **output)
+static int http(const char *method, const char *url, const char *type, const char *body,
+                const char *bearer, long *status, json_t **output)
 {
     struct response response = {0};
     *output = NULL;
-    char *authorization;
-    if (asprintf(&authorization, "Authorization: Bearer %s", access_token) < 0)
+    struct curl_slist *headers = type ? curl_slist_append(NULL, type) : NULL;
+    if (type && !headers)
         return -ENOMEM;
-    struct curl_slist *headers = curl_slist_append(NULL, authorization);
-    free(authorization);
-    if (!headers)
-        return -ENOMEM;
+    if (bearer) {
+        char *authorization;
+        if (asprintf(&authorization, "Authorization: Bearer %s", bearer) < 0) {
+            curl_slist_free_all(headers);
+            return -ENOMEM;
+        }
+        struct curl_slist *list = curl_slist_append(headers, authorization);
+        free(authorization);
+        if (!list) {
+            curl_slist_free_all(headers);
+            return -ENOMEM;
+        }
+        headers = list;
+    }
     curl_easy_reset(curl);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_PATH_AS_IS, 1L);
-    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    if (body || strcmp(method, "POST") == 0)
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body ? body : "");
 
     CURLcode outcome = curl_easy_perform(curl);
     int result = outcome == CURLE_OK ? 0 : (outcome == CURLE_OPERATION_TIMEDOUT ? -ETIMEDOUT : -EIO);
@@ -119,24 +132,33 @@ static int http_error(long status)
     }
 }
 
-int google_get(const char *path, json_t **output)
+int google_request(const char *method, const char *path, json_t *input, json_t **output)
 {
-    *output = NULL;
+    if (output)
+        *output = NULL;
     if (!path)
         return -ENOMEM;
+    int result;
     char *url;
     if (asprintf(&url, "%s%s", GOOGLE_TASKS_ORIGIN, path) < 0)
         return -ENOMEM;
+    char *body = input ? json_dumps(input, JSON_COMPACT) : NULL;
+    const char *type = input ? "Content-Type: application/json" : NULL;
     json_t *response = NULL;
     long status = 0;
-    int result = http_get(url, &status, &response);
-    if (result == 0 && (status < 200 || status >= 300))
-        result = http_error(status);
-    if (result == 0)
+    if (input && !body)
+        result = -ENOMEM;
+    else {
+        result = http(method, url, type, body, access_token, &status, &response);
+        if (result == 0 && (status < 200 || status >= 300))
+            result = http_error(status);
+    }
+    if (result == 0 && output)
         *output = response;
     else
         json_decref(response);
     free(url);
+    free(body);
     return result;
 }
 
@@ -150,7 +172,7 @@ int google_items(const char *path, json_t **items)
     int result = query ? 0 : -ENOMEM;
     for (size_t page = 0; query; ++page) {
         json_t *response;
-        result = google_get(query, &response);
+        result = google_request("GET", query, NULL, &response);
         free(query);
         query = NULL;
         if (result < 0)

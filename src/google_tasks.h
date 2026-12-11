@@ -9,7 +9,7 @@
 
 int google_init(const char *token);
 void google_cleanup(void);
-int google_get(const char *path, json_t **output);
+int google_request(const char *method, const char *path, json_t *input, json_t **output);
 int google_items(const char *path, json_t **items);
 char *google_escape(const char *value);
 

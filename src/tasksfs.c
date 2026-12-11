@@ -13,9 +13,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#define WRITE_LIMIT 65536
 #define TASK_TITLE_LIMIT 250
+#define NEW_LIST_NAME ".new-list.json"
+#define NEW_TASK_NAME ".new.json"
 
-enum kind { ROOT, LIST, TASK };
+enum kind { ROOT, LIST, TASK, NEW_LIST, NEW_TASK };
 
 struct node {
     enum kind kind;
@@ -29,6 +32,9 @@ struct opened {
     struct node node;
     char *data;
     size_t size;
+    bool writable;
+    bool committed;
+    int error;
 };
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -135,8 +141,9 @@ static int parse(const char *path, struct node *node)
         return -ENOENT;
     const char *list = path + 1;
     const char *slash = strchr(list, '/');
-    if (!*list) {
-        node->kind = ROOT;
+    if (!*list || strcmp(list, NEW_LIST_NAME) == 0) {
+        node->kind = *list ? NEW_LIST : ROOT;
+        strcpy(node->api, LISTS_PATH);
         return 0;
     }
 
@@ -145,7 +152,8 @@ static int parse(const char *path, struct node *node)
     if (!length || length >= sizeof(list_name))
         return -ENOENT;
     const char *name = slash ? slash + 1 : NULL;
-    if (name) {
+    bool new_task = name && strcmp(name, NEW_TASK_NAME) == 0;
+    if (name && !new_task) {
         size_t size = strlen(name);
         if (size <= 5 || size > 255 || strchr(name, '/') || strcmp(name + size - 5, ".json"))
             return -ENOENT;
@@ -163,6 +171,9 @@ static int parse(const char *path, struct node *node)
     } else if (!name) {
         node->kind = LIST;
         strcpy(node->list_id, list_id);
+    } else if (new_task) {
+        node->kind = NEW_TASK;
+        snprintf(node->api, sizeof(node->api), TASKS_PATH "%s/tasks", list_id);
     } else {
         char *task_id;
         result = lookup_id(list_id, name, &task_id);
@@ -187,7 +198,7 @@ static struct opened *handle(const struct fuse_file_info *fi)
 static int task_json(const struct node *node, char **data)
 {
     json_t *task;
-    int result = google_get(node->api, &task);
+    int result = google_request("GET", node->api, NULL, &task);
     if (result == 0 && !json_field(task, "id"))
         result = -EIO;
     if (result == 0 && json_is_true(json_object_get(task, "deleted")))
@@ -226,7 +237,8 @@ static int fs_getattr(const char *path, struct stat *info, struct fuse_file_info
     if (result == 0) {
         bool directory = node.kind == ROOT || node.kind == LIST;
         *info = (struct stat){
-            .st_mode = directory ? S_IFDIR | 0555 : S_IFREG | 0444,
+            .st_mode = directory ? S_IFDIR | 0755
+                                   : S_IFREG | (node.kind == TASK ? 0644 : 0222),
             .st_nlink = directory ? 2 : 1,
             .st_uid = getuid(), .st_gid = getgid(), .st_size = (off_t)size,
         };
@@ -254,7 +266,9 @@ static int fs_readdir(const char *path, void *buffer, fuse_fill_dir_t fill, off_
             result = -ENOTDIR;
     }
     if (result == 0) {
-        if (fill(buffer, ".", NULL, 0, 0) || fill(buffer, "..", NULL, 0, 0))
+        const char *control = node.kind == ROOT ? NEW_LIST_NAME : NEW_TASK_NAME;
+        if (fill(buffer, ".", NULL, 0, 0) || fill(buffer, "..", NULL, 0, 0) ||
+            fill(buffer, control, NULL, 0, 0))
             result = -ENOMEM;
         const char *name;
         json_t *id;
@@ -272,20 +286,29 @@ static int fs_readdir(const char *path, void *buffer, fuse_fill_dir_t fill, off_
 
 static int fs_open(const char *path, struct fuse_file_info *fi)
 {
-    if ((fi->flags & O_ACCMODE) != O_RDONLY || (fi->flags & O_TRUNC))
-        return -EROFS;
+    if (fi->flags & O_APPEND)
+        return -EINVAL;
     struct opened *file = calloc(1, sizeof(*file));
     if (!file)
         return -ENOMEM;
 
+    file->writable = (fi->flags & O_ACCMODE) != O_RDONLY;
     pthread_mutex_lock(&mutex);
     int result = parse(path, &file->node);
     if (result == 0 && (file->node.kind == ROOT || file->node.kind == LIST))
         result = -EISDIR;
-    if (result == 0) {
-        result = task_json(&file->node, &file->data);
-        if (result == 0)
-            file->size = strlen(file->data);
+    if (result == 0 && file->writable && !(fi->flags & O_TRUNC))
+        result = -EINVAL;
+    if (result == 0 && file->node.kind == TASK) {
+        if (file->writable)
+            result = google_request("GET", file->node.api, NULL, NULL);
+        else {
+            result = task_json(&file->node, &file->data);
+            if (result == 0)
+                file->size = strlen(file->data);
+        }
+    } else if (result == 0 && !file->writable) {
+        result = -EACCES;
     }
     pthread_mutex_unlock(&mutex);
 
@@ -304,6 +327,8 @@ static int fs_read(const char *path, char *buffer, size_t size, off_t offset,
 {
     (void)path;
     const struct opened *file = handle(fi);
+    if (file->writable)
+        return -EBADF;
     if (offset < 0)
         return -EINVAL;
     if ((uintmax_t)offset >= file->size)
@@ -315,6 +340,67 @@ static int fs_read(const char *path, char *buffer, size_t size, off_t offset,
     return (int)size;
 }
 
+static int fs_write(const char *path, const char *buffer, size_t size, off_t offset,
+                    struct fuse_file_info *fi)
+{
+    (void)path;
+    struct opened *file = handle(fi);
+    pthread_mutex_lock(&mutex);
+    int result = file->error;
+    if (!file->writable || file->committed) {
+        result = -EBADF;
+    } else if (result == 0) {
+        if (offset < 0 || (uintmax_t)offset != file->size) {
+            result = file->error = -EINVAL;
+        } else if (size > WRITE_LIMIT - file->size) {
+            result = file->error = -EFBIG;
+        } else if (size) {
+            char *data = realloc(file->data, file->size + size);
+            if (!data) {
+                result = file->error = -ENOMEM;
+            } else {
+                memcpy(data + file->size, buffer, size);
+                file->data = data;
+                file->size += size;
+                result = (int)size;
+            }
+        }
+    }
+    pthread_mutex_unlock(&mutex);
+    return result;
+}
+
+static int fs_flush(const char *path, struct fuse_file_info *fi)
+{
+    (void)path;
+    struct opened *file = handle(fi);
+    pthread_mutex_lock(&mutex);
+    if (file->writable && file->size && !file->committed && !file->error) {
+        file->committed = true;
+        json_t *input = json_loadb(file->data, file->size, JSON_REJECT_DUPLICATES, NULL);
+        const json_t *title = json_object_get(input, "title");
+        if (!json_is_object(input)) {
+            file->error = -EINVAL;
+        } else if (file->node.kind != NEW_LIST &&
+                   json_string_length(title) > TASK_TITLE_LIMIT) {
+            file->error = -ENAMETOOLONG;
+        } else {
+            const char *method = file->node.kind == TASK ? "PATCH" : "POST";
+            file->error = google_request(method, file->node.api, input, NULL);
+        }
+        json_decref(input);
+    }
+    int result = file->error;
+    pthread_mutex_unlock(&mutex);
+    return result;
+}
+
+static int fs_fsync(const char *path, int datasync, struct fuse_file_info *fi)
+{
+    (void)datasync;
+    return fs_flush(path, fi);
+}
+
 static int fs_release(const char *path, struct fuse_file_info *fi)
 {
     (void)path;
@@ -324,12 +410,42 @@ static int fs_release(const char *path, struct fuse_file_info *fi)
     return 0;
 }
 
+static int fs_unlink(const char *path)
+{
+    struct node node;
+    pthread_mutex_lock(&mutex);
+    int result = parse(path, &node);
+    if (result == 0)
+        result = node.kind == TASK ? google_request("DELETE", node.api, NULL, NULL) : -EPERM;
+    pthread_mutex_unlock(&mutex);
+    return result;
+}
+
+static int fs_rmdir(const char *path)
+{
+    struct node node;
+    json_t *items = NULL;
+    pthread_mutex_lock(&mutex);
+    int result = parse(path, &node);
+    if (result == 0)
+        result = node.kind == LIST ? list_tasks(node.list_id, &items) : -ENOTDIR;
+    if (result == 0) {
+        char api[300];
+        snprintf(api, sizeof(api), LISTS_PATH "/%s", node.list_id);
+        result = json_array_size(items) ? -ENOTEMPTY : google_request("DELETE", api, NULL, NULL);
+    }
+    json_decref(items);
+    pthread_mutex_unlock(&mutex);
+    return result;
+}
+
 static void *fs_init(struct fuse_conn_info *connection, struct fuse_config *config)
 {
     (void)connection;
     config->attr_timeout = 0;
     config->entry_timeout = 0;
     config->negative_timeout = 0;
+    config->hard_remove = 1;
     return NULL;
 }
 
@@ -339,7 +455,12 @@ static const struct fuse_operations operations = {
     .readdir = fs_readdir,
     .open = fs_open,
     .read = fs_read,
+    .write = fs_write,
+    .flush = fs_flush,
+    .fsync = fs_fsync,
     .release = fs_release,
+    .unlink = fs_unlink,
+    .rmdir = fs_rmdir,
 };
 
 int main(int argc, char **argv)
